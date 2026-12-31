@@ -1,11 +1,14 @@
 // ==UserScript==
 // @name         Pixiv 小说与作品下载器
 // @namespace    https://github.com/local/pixiv-novel-extractor
-// @version      0.3.1
+// @version      0.3.3
+// @homepageURL  https://github.com/fc235/vm-pixiv-novel
+// @updateURL    https://raw.githubusercontent.com/fc235/vm-pixiv-novel/master/pixiv-novel-extractor.user.js
+// @downloadURL  https://raw.githubusercontent.com/fc235/vm-pixiv-novel/master/pixiv-novel-extractor.user.js
 // @description  提取 Pixiv 小说，并下载插画或漫画作品的原图。
 // @match        https://www.pixiv.net/novel/show.php?id=*
 // @match        https://www.pixiv.net/artworks/*
-// @require      https://cdn.jsdelivr.net/npm/jszip@3.9.1/dist/jszip.min.js
+// @require      https://cdn.jsdelivr.net/npm/fflate@0.8.4/umd/index.js#sha256=f1207c7b7730d0138d47f46498c8fcfbf55dcfd0a9c76aeafa3c9c1d8b0abc60
 // @grant        GM_registerMenuCommand
 // @grant        GM_setClipboard
 // @grant        GM_download
@@ -45,11 +48,15 @@
     }
   };
 
+  // Keep the per-artwork request count bounded so several open Pixiv tabs can
+  // make progress without creating an unbounded burst of image requests.
+  const DEFAULT_ARTWORK_DOWNLOAD_CONCURRENCY = 4;
+
   const formatPageFilename = (index, total, url) => (
     `${String(index + 1).padStart(Math.max(3, String(total).length), '0')}.${imageExtension(url)}`
   );
 
-  const convertPixivText = (raw) => String(raw ?? '')
+  const convertPixivText = (raw, imageNames = new Map()) => replaceNovelImageReferences(raw, imageNames)
     .replace(/\r\n?/g, '\n')
     .replace(/\[\[rb:([^\]>]+?)\s*>\s*([^\]]+?)\]\]/g, '$1（$2）')
     .replace(/\[chapter:([^\]]+)]/g, '\n\n$1\n\n')
@@ -62,6 +69,84 @@
     .replace(/\n{3,}/g, '\n\n')
     .replace(/(\[跳转至第 \d+ 页])\n\n(?=\[插图：)/g, '$1\n')
     .trim();
+
+  const novelImageReferencePattern = /\[(pixivimage|uploadedimage):(\d+)(?:-(\d+))?(?::s)?\]/g;
+
+  const novelImageReferenceKey = (type, id, page) => (
+    `${type}:${id}:${page || 1}`
+  );
+
+  const originalImageUrl = (value) => {
+    const candidate = typeof value === 'string'
+      ? value
+      : value?.urls?.original || value?.original || value?.url;
+    return typeof candidate === 'string' && /^https:\/\/i\.pximg\.net\//.test(candidate)
+      ? candidate
+      : null;
+  };
+
+  const replaceNovelImageReferences = (raw, imageNames = new Map()) => String(raw ?? '')
+    .replace(novelImageReferencePattern, (match, type, id, page) => (
+      imageNames.get(novelImageReferenceKey(type, id, page)) || match
+    ));
+
+  const escapeHtml = (value) => String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+  const binaryToBase64 = (data, encodeBase64) => {
+    if (typeof encodeBase64 !== 'function') throw new Error('浏览器缺少图片编码组件');
+    const bytes = new Uint8Array(data);
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let index = 0; index < bytes.length; index += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+    }
+    return encodeBase64(binary);
+  };
+
+  const imageMimeType = (url) => {
+    const extension = imageExtension(url);
+    return extension === 'jpg' || extension === 'jpeg'
+      ? 'image/jpeg'
+      : `image/${extension}`;
+  };
+
+  const formatNovelHtml = ({ title, text, images = [], chapters = [] }, embeddedImages = new Map()) => {
+    const renderText = (value) => String(value ?? '')
+      .split('\n')
+      .map((line) => {
+        const imagePattern = /\[插图文件：([^\]]+)\]/g;
+        let html = '';
+        let cursor = 0;
+        let match;
+        while ((match = imagePattern.exec(line))) {
+          html += escapeHtml(line.slice(cursor, match.index));
+          const image = embeddedImages.get(match[1]);
+          html += image
+            ? `<img src="${image.dataUrl}" alt="${escapeHtml(match[1])}">`
+            : escapeHtml(match[0]);
+          cursor = match.index + match[0].length;
+        }
+        html += escapeHtml(line.slice(cursor));
+        return `<p>${html || '&nbsp;'}</p>`;
+      })
+      .join('\n');
+    const toc = chapters.length
+      ? `<nav aria-label="目录"><h2>目录</h2><ol>${chapters.map((chapter, index) => (
+          `<li><a href="#chapter-${index + 1}">第 ${index + 1} 篇：${escapeHtml(chapter.title)}</a></li>`
+        )).join('')}</ol></nav>`
+      : '';
+    const body = chapters.length
+      ? chapters.map((chapter, index) => (
+          `<section id="chapter-${index + 1}"><h2>第 ${index + 1} 篇：${escapeHtml(chapter.title)}</h2>${renderText(chapter.text)}</section>`
+        )).join('\n')
+      : renderText(text);
+    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>body{max-width:48rem;margin:2rem auto;padding:0 1rem;line-height:1.8;font-family:system-ui,"Microsoft YaHei",sans-serif}h1{text-align:center}h2{margin-top:2em}nav{padding:1em 1.5em;margin:1.5em 0;background:#f5f5f5}nav h2{margin-top:0}nav a{color:inherit}p{white-space:pre-wrap;margin:0 0 .8em}img{display:block;max-width:100%;height:auto;margin:1em auto}section{scroll-margin-top:1rem}</style></head><body><h1>${escapeHtml(title)}</h1>${toc}${body}</body></html>`;
+  };
 
   const sanitizeFilename = (name) => {
     let cleaned = String(name ?? '')
@@ -134,11 +219,52 @@
       const body = responseBody(await requestJson(`/ajax/novel/${novelId}?lang=zh`));
       if (typeof body.content !== 'string') throw new Error('Pixiv 响应缺少小说正文');
 
+      const references = [];
+      const referenceKeys = new Set();
+      novelImageReferencePattern.lastIndex = 0;
+      for (const match of body.content.matchAll(novelImageReferencePattern)) {
+        const [, type, imageId, page] = match;
+        const key = novelImageReferenceKey(type, imageId, page);
+        if (!referenceKeys.has(key)) {
+          referenceKeys.add(key);
+          references.push({ key, type, imageId, page: page || '1' });
+        }
+      }
+
+      let insertedImages = {};
+      const pixivReferences = references.filter((reference) => reference.type === 'pixivimage');
+      if (pixivReferences.length) {
+        const query = pixivReferences.map(({ imageId, page }) => (
+          `id[]=${encodeURIComponent(`${imageId}-${page}`)}`
+        )).join('&');
+        try {
+          insertedImages = responseBody(await requestJson(
+            `/ajax/novel/${novelId}/insert_illusts?${query}&lang=zh`
+          )) || {};
+        } catch (_error) {
+          insertedImages = {};
+        }
+      }
+
+      const imageNames = new Map();
+      const images = [];
+      for (const reference of references) {
+        const embedded = reference.type === 'uploadedimage'
+          ? body.textEmbeddedImages?.[reference.imageId]
+          : insertedImages[`${reference.imageId}-${reference.page}`]?.illust;
+        const url = originalImageUrl(embedded?.images || embedded);
+        if (!url) continue;
+        const name = `images/${novelId}-${String(images.length + 1).padStart(3, '0')}.${imageExtension(url)}`;
+        imageNames.set(reference.key, `[插图文件：${name}]`);
+        images.push({ key: reference.key, name, url });
+      }
+
       const seriesId = body.seriesNavData?.seriesId;
       return {
         id: String(body.id ?? novelId),
         title: String(body.title ?? '').trim() || `作品 ${novelId}`,
-        text: convertPixivText(body.content),
+        text: convertPixivText(body.content, imageNames),
+        ...(images.length ? { images } : {}),
         series: seriesId == null
           ? null
           : {
@@ -257,18 +383,20 @@
     await Promise.resolve(clipboard(text, 'text'));
   };
 
-  const requestBinary = (url, gmRequest) => new Promise((resolve, reject) => {
+  const requestBinary = (url, gmRequest, timeout = 0) => new Promise((resolve, reject) => {
     try {
       gmRequest({
         method: 'GET',
         url,
         headers: { Referer: 'https://www.pixiv.net/' },
         responseType: 'arraybuffer',
+        timeout,
         onload: (response) => {
           if (response.status >= 200 && response.status < 300) resolve(response.response);
           else reject(new Error(`HTTP ${response.status}`));
         },
         onerror: () => reject(new Error('图片请求失败')),
+        onabort: () => reject(new Error('图片请求中断')),
         ontimeout: () => reject(new Error('图片请求超时'))
       });
     } catch (error) {
@@ -276,7 +404,7 @@
     }
   });
 
-  const downloadBlob = (filename, blob, environment) => {
+  const downloadBlob = (filename, blob, environment, saveAs = true) => {
     const url = environment.createObjectURL(blob);
 
     return new Promise((resolve, reject) => {
@@ -293,8 +421,9 @@
         environment.download({
           url,
           name: filename,
-          saveAs: true,
+          saveAs,
           onload: () => finish(),
+          ontimeout: () => finish(new Error('下载超时')),
           onerror: () => finish(new Error('下载失败'))
         });
       } catch (error) {
@@ -308,7 +437,105 @@
     return downloadBlob(`${sanitizeFilename(title)}.txt`, blob, environment);
   };
 
-  const createArtworkDownloader = ({ requestBinary: fetchBinary, createZip, makeBlob, downloadFile }) => {
+  const createNovelDownloader = ({
+    requestBinary: fetchBinary,
+    makeBlob,
+    downloadFile,
+    encodeBase64,
+    concurrency = DEFAULT_ARTWORK_DOWNLOAD_CONCURRENCY
+  }) => {
+    const fetchImage = async (image) => {
+      let lastError;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          return await fetchBinary(image.url);
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      throw lastError;
+    };
+
+    const download = async (document) => {
+      const images = Array.isArray(document.images) ? document.images : [];
+      if (!images.length && !document.forceHtml) return { kind: 'text' };
+
+      const data = new Array(images.length);
+      let nextIndex = 0;
+      const workerCount = Math.min(
+        images.length,
+        Math.max(1, Math.floor(Number(concurrency) || 1))
+      );
+      const worker = async () => {
+        while (true) {
+          const index = nextIndex;
+          nextIndex += 1;
+          if (index >= images.length) return;
+          data[index] = await fetchImage(images[index]);
+        }
+      };
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+      const embeddedImages = new Map(images.map((image, index) => [image.name, {
+        dataUrl: `data:${imageMimeType(image.url)};base64,${binaryToBase64(data[index], encodeBase64)}`
+      }]));
+      const html = formatNovelHtml(document, embeddedImages);
+      const blob = makeBlob([html], { type: 'text/html;charset=utf-8' });
+      await downloadFile(`${sanitizeFilename(document.title)}.html`, blob);
+      return { kind: 'html', imageCount: images.length };
+    };
+
+    return { download };
+  };
+
+  // A hidden tab may wait seconds for each chained setTimeout. Yield between
+  // blocks via a message instead, so packing also stays responsive in front.
+  const yieldToBrowser = () => new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      port2.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+
+  const createStoredZip = () => {
+    if (typeof fflate === 'undefined') throw new Error('ZIP 组件未加载');
+    const parts = [];
+    const zip = new fflate.Zip((error, chunk) => {
+      if (error) throw error;
+      parts.push(chunk);
+    });
+    return {
+      async file(name, data) {
+        const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
+        const entry = new fflate.ZipPassThrough(name);
+        zip.add(entry);
+        const blockSize = 4 * 1024 * 1024;
+        let offset = 0;
+        do {
+          await yieldToBrowser();
+          const end = offset + blockSize;
+          entry.push(bytes.subarray(offset, end), end >= bytes.length);
+          offset = end;
+        } while (offset < bytes.length);
+      },
+      finish() {
+        // ZipPassThrough emits all its chunks synchronously, including the directory at end().
+        zip.end();
+        return new Blob(parts, { type: 'application/zip' });
+      }
+    };
+  };
+
+  const createArtworkDownloader = ({
+    requestBinary: fetchBinary,
+    createZip,
+    makeBlob,
+    downloadFile,
+    concurrency = DEFAULT_ARTWORK_DOWNLOAD_CONCURRENCY
+  }) => {
     const fetchPage = async (page) => {
       let lastError;
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -336,33 +563,64 @@
       }
 
       const zip = createZip();
-      const failures = [];
+      const failures = new Array(total);
+      const pageData = new Array(total);
       let successCount = 0;
-      for (let index = 0; index < total; index += 1) {
-        const page = artwork.pages[index];
-        try {
-          zip.file(formatPageFilename(page.index, total, page.url), await fetchPage(page));
-          successCount += 1;
-        } catch (error) {
-          failures.push({ page, url: page.url, error });
-          if (failures.length / total > 0.2) {
-            throw new Error(`失败图片超过 20%（${failures.length} / ${total}），已停止下载`);
+      let failureCount = 0;
+      let completed = 0;
+      let nextIndex = 0;
+      let stopScheduling = false;
+      const workerCount = Math.min(
+        total,
+        Math.max(1, Math.floor(Number(concurrency) || 1))
+      );
+
+      const downloadWorker = async () => {
+        while (!stopScheduling) {
+          const index = nextIndex;
+          nextIndex += 1;
+          if (index >= total) return;
+
+          const page = artwork.pages[index];
+          try {
+            pageData[index] = await fetchPage(page);
+            successCount += 1;
+          } catch (error) {
+            failures[index] = { page, url: page.url, error };
+            failureCount += 1;
+            if (failureCount / total > 0.2) stopScheduling = true;
           }
+
+          completed += 1;
+          onProgress({ phase: 'download', done: completed, total });
         }
-        onProgress({ phase: 'download', done: index + 1, total });
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => downloadWorker()));
+
+      const failureList = failures.filter(Boolean);
+      if (failureCount / total > 0.2) {
+        throw new Error(`失败图片超过 20%（${failureCount} / ${total}），已停止下载`);
       }
 
-      if (failures.length) {
-        zip.file('下载失败.txt', failures.map(({ page, url, error }) => (
+      onProgress({ phase: 'zip', percent: 0 });
+      for (let index = 0; index < total; index += 1) {
+        if (pageData[index] !== undefined) {
+          const page = artwork.pages[index];
+          await zip.file(formatPageFilename(page.index, total, page.url), pageData[index]);
+        }
+        if (index + 1 < total) onProgress({ phase: 'zip', percent: (index + 1) * 100 / total });
+      }
+
+      if (failureList.length) {
+        await zip.file('下载失败.txt', failureList.map(({ page, url, error }) => (
           `第 ${page.index + 1} 页：${url} — ${errorMessage(error)}`
         )).join('\n'));
       }
-      const blob = await zip.generateAsync(
-        { type: 'blob', compression: 'STORE' },
-        (metadata) => onProgress({ phase: 'zip', percent: metadata.percent })
-      );
+      const blob = zip.finish();
+      onProgress({ phase: 'zip', percent: 100 });
       await downloadFile(`[pixiv_${artwork.id}] ${sanitizeFilename(artwork.title)}.zip`, blob);
-      return { kind: 'zip', successCount, failureCount: failures.length };
+      return { kind: 'zip', successCount, failureCount: failureList.length };
     };
 
     return { download };
@@ -376,6 +634,7 @@
       fallback,
       copy,
       download,
+      downloadNovel,
       setStatus,
       setBusy,
       onNovelLoaded
@@ -413,7 +672,9 @@
 
     const downloadCurrent = () => run(async () => {
       const novel = await loadCurrent();
-      await download(novel.title, formatNovel(novel));
+      const text = formatNovel(novel);
+      if (novel.images?.length && downloadNovel) await downloadNovel({ ...novel, text });
+      else await download(novel.title, text);
       setStatus('已开始下载当前小说');
     });
 
@@ -431,11 +692,34 @@
 
     const downloadSeries = () => run(async () => {
       const series = await loadSeries();
-      await download(series.title, formatSeries(series.title, series.results));
+      const text = formatSeries(series.title, series.results);
+      const images = series.results
+        .filter((item) => item.ok && Array.isArray(item.novel?.images))
+        .flatMap((item) => item.novel.images);
+      const chapters = series.results.map((item) => ({
+        title: item.ok ? item.novel.title : `作品 ${item.id}`,
+        text: item.ok ? item.novel.text : `[提取失败：${item.error}]`
+      }));
+      if (downloadNovel) {
+        await downloadNovel({ title: series.title, text, images, chapters, forceHtml: true });
+      } else {
+        await download(series.title, text);
+      }
       setStatus(seriesDoneStatus(series));
     });
 
     return { loadCurrent, copyCurrent, downloadCurrent, downloadSeries };
+  };
+
+  // Keep the tab eligible for background work while this download is active.
+  // A shared lock lets several artwork tabs run without waiting on each other.
+  const protectArtworkDownload = async (download) => {
+    try {
+      await globalThis.navigator?.locks?.request('pixiv-artwork-download',
+        { mode: 'shared', ifAvailable: true }, () => download);
+    } catch (_error) {
+      // Locks are optional. The controller handles errors on the original promise.
+    }
   };
 
   const createArtworkController = ({ resolveId, client, downloader, setStatus, setBusy }) => {
@@ -486,6 +770,7 @@
       }).finally(() => {
         activeDownload = null;
       });
+      protectArtworkDownload(activeDownload);
       return activeDownload;
     };
 
@@ -640,18 +925,28 @@
     setValue: typeof GM_setValue === 'function' ? GM_setValue : undefined,
     registerMenuCommand: GM_registerMenuCommand,
     Blob,
+    encodeBase64: typeof btoa === 'function' ? (value) => btoa(value) : undefined,
     createObjectURL: (blob) => URL.createObjectURL(blob),
     revokeObjectURL: (url) => URL.revokeObjectURL(url),
     delay: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
-    createZip: () => {
-      if (typeof JSZip !== 'function') throw new Error('ZIP 组件未加载');
-      return new JSZip();
-    },
+    createZip: createStoredZip,
     createPanel
   });
 
   const bootstrapNovel = (runtime, id, requestJson) => {
     const client = createPixivClient(requestJson, runtime.delay);
+    const novelDownloader = typeof runtime.gmRequest === 'function'
+      ? createNovelDownloader({
+          requestBinary: (url) => requestBinary(url, runtime.gmRequest),
+          makeBlob: (parts, options) => new runtime.Blob(parts, options),
+          encodeBase64: runtime.encodeBase64,
+          downloadFile: (filename, blob) => downloadBlob(filename, blob, {
+            createObjectURL: runtime.createObjectURL,
+            revokeObjectURL: runtime.revokeObjectURL,
+            download: runtime.download
+          })
+        })
+      : null;
     const panel = runtime.createPanel(runtime.document, {}, {
       initialCollapsed: readCollapsedPreference(runtime.getValue),
       onCollapsedChange: (value) => saveCollapsedPreference(runtime.setValue, value)
@@ -668,6 +963,9 @@
         revokeObjectURL: runtime.revokeObjectURL,
         download: runtime.download
       }),
+      downloadNovel: novelDownloader
+        ? (novel) => novelDownloader.download(novel)
+        : null,
       setStatus: panel.setStatus,
       setBusy: panel.setBusy,
       onNovelLoaded: (novel) => panel.setSeriesAvailable(Boolean(novel.series))
@@ -697,15 +995,12 @@
     const downloader = createArtworkDownloader({
       requestBinary: (url) => {
         if (typeof runtime.gmRequest !== 'function') throw new Error('原图请求组件不可用');
-        return requestBinary(url, runtime.gmRequest);
+        return requestBinary(url, runtime.gmRequest, 120_000);
       },
       createZip: runtime.createZip,
       makeBlob: (parts, options) => new runtime.Blob(parts, options),
-      downloadFile: (filename, blob) => downloadBlob(filename, blob, {
-        createObjectURL: runtime.createObjectURL,
-        revokeObjectURL: runtime.revokeObjectURL,
-        download: runtime.download
-      })
+      downloadFile: (filename, blob) => downloadBlob(filename, blob, runtime,
+        !runtime.document.hidden && runtime.document.hasFocus?.() !== false)
     });
     const controller = createArtworkController({
       resolveId: () => parseArtworkId(getHref()),
@@ -753,8 +1048,13 @@
     parseNovelId,
     parseArtworkId,
     imageExtension,
+    DEFAULT_ARTWORK_DOWNLOAD_CONCURRENCY,
     formatPageFilename,
     convertPixivText,
+    replaceNovelImageReferences,
+    formatNovelHtml,
+    binaryToBase64,
+    imageMimeType,
     sanitizeFilename,
     formatNovel,
     formatSeries,
@@ -765,6 +1065,7 @@
     requestBinary,
     downloadBlob,
     downloadText,
+    createNovelDownloader,
     createArtworkDownloader,
     createController,
     createArtworkController,

@@ -5,14 +5,27 @@ const path = require('node:path');
 const vm = require('node:vm');
 const core = require('../pixiv-novel-extractor.user.js');
 
+test('GitHub updates preserve the installed script identity and use the public script URL', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'pixiv-novel-extractor.user.js'), 'utf8');
+  const header = source.split('// ==/UserScript==')[0];
+  const meta = Object.fromEntries(
+    Array.from(header.matchAll(/^\/\/ @(\w+)[ \t]+(.+)$/gm), ([, key, value]) => [key, value])
+  );
+  const scriptUrl = 'https://raw.githubusercontent.com/fc235/vm-pixiv-novel/master/pixiv-novel-extractor.user.js';
+  assert.equal(meta.name, 'Pixiv 小说与作品下载器');
+  assert.equal(meta.namespace, 'https://github.com/local/pixiv-novel-extractor');
+  assert.equal(meta.updateURL, scriptUrl);
+  assert.equal(meta.downloadURL, scriptUrl);
+  assert.equal(meta.version, '0.3.3');
+});
+
 test('metadata declares artwork release dependencies', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'pixiv-novel-extractor.user.js'), 'utf8');
-  assert.match(source, /\/\/ @version\s+0\.3\.1/);
   assert.match(source, /\/\/ @match\s+https:\/\/www\.pixiv\.net\/artworks\/\*/);
-  assert.match(source, /jszip@3\.9\.1\/dist\/jszip\.min\.js/);
+  assert.match(source, /fflate@0\.8\.4\/umd\/index\.js/);
   assert.match(source, /\/\/ @grant\s+GM_xmlhttpRequest/);
   assert.match(source, /\/\/ @connect\s+i\.pximg\.net/);
-  assert.doesNotMatch(source, /jszip@(?:latest|\*)/i);
+  assert.doesNotMatch(source, /jszip@|fflate@(?:latest|\*)/i);
 });
 
 test('parses only Pixiv novel detail IDs', () => {
@@ -112,6 +125,42 @@ test('maps a Pixiv novel response', async () => {
     text: '字（じ）',
     series: { id: '7', title: '系列名' }
   });
+});
+
+test('resolves Pixiv novel inline images into downloadable image metadata', async () => {
+  const calls = [];
+  const client = core.createPixivClient(async (url) => {
+    calls.push(url);
+    if (url.includes('/insert_illusts')) {
+      return {
+        error: false,
+        body: {
+          '42-1': { illust: { images: { urls: { original: 'https://i.pximg.net/42_p0.png' } } } }
+        }
+      };
+    }
+    return {
+      error: false,
+      body: {
+        id: '10',
+        title: '带图小说',
+        content: '开头\n[pixivimage:42]\n结尾\n[uploadedimage:7]',
+        textEmbeddedImages: {
+          7: { urls: { original: 'https://i.pximg.net/uploaded.jpg' } }
+        }
+      }
+    };
+  }, async () => {});
+
+  const novel = await client.getNovel('10');
+
+  assert.match(calls[1], /\/ajax\/novel\/10\/insert_illusts\?id\[\]=42-1/);
+  assert.match(novel.text, /\[插图文件：images\/10-001\.png\]/);
+  assert.match(novel.text, /\[插图文件：images\/10-002\.jpg\]/);
+  assert.deepEqual(novel.images.map(({ name, url }) => [name, url]), [
+    ['images/10-001.png', 'https://i.pximg.net/42_p0.png'],
+    ['images/10-002.jpg', 'https://i.pximg.net/uploaded.jpg']
+  ]);
 });
 
 test('paginates series content by last order without duplicates', async () => {
@@ -278,6 +327,23 @@ test('rejects failed image responses', async () => {
   }), /HTTP 403/);
 });
 
+test('interrupted image requests release their slot for the existing retry', async () => {
+  const attempts = [];
+  const downloader = core.createArtworkDownloader({
+    requestBinary: (url) => core.requestBinary(url, (options) => {
+      attempts.push(options);
+      if (attempts.length === 1) options.onabort?.();
+      else options.onload({ status: 200, response: new ArrayBuffer(1) });
+    }),
+    makeBlob: () => ({}),
+    downloadFile: async () => {}
+  });
+  const finished = downloader.download({ id: '10', title: '单图', pages: artworkPages(1) });
+  await new Promise(setImmediate);
+  assert.equal(attempts.length, 2);
+  assert.equal((await finished).successCount, 1);
+});
+
 test('downloads a UTF-8 text blob and revokes its URL', async () => {
   const calls = { blobs: [], downloads: [], revoked: [] };
   class FakeBlob {
@@ -302,13 +368,65 @@ test('downloads a UTF-8 text blob and revokes its URL', async () => {
   assert.equal(calls.blobs[0].type, 'text/plain;charset=utf-8');
   assert.equal(calls.downloads[0].url, 'blob:test');
   assert.equal(calls.downloads[0].name, 'A_B.txt');
+  assert.equal(calls.downloads[0].saveAs, true);
   assert.deepEqual(calls.revoked, ['blob:test']);
+});
+
+test('a save timeout releases the Blob URL and rejects the download', async () => {
+  const revoked = [];
+  await assert.rejects(core.downloadBlob('作品.zip', {}, {
+    createObjectURL: () => 'blob:zip',
+    revokeObjectURL: (url) => revoked.push(url),
+    download(options) {
+      options.ontimeout?.();
+      options.onload();
+    }
+  }), /下载超时/);
+  assert.deepEqual(revoked, ['blob:zip']);
+});
+
+test('downloads a novel with inline images as one self-contained HTML document', async () => {
+  const files = [];
+  const downloader = core.createNovelDownloader({
+    requestBinary: async () => new Uint8Array([72, 105]),
+    makeBlob: (parts, options) => ({ parts, type: options.type }),
+    encodeBase64: (value) => Buffer.from(value, 'binary').toString('base64'),
+    downloadFile: async (name, blob) => files.push([name, blob])
+  });
+
+  const result = await downloader.download({
+    title: '带图/小说',
+    text: '正文\n[插图文件：images/10-001.jpg]',
+    images: [{ name: 'images/10-001.jpg', url: 'https://i.pximg.net/10.jpg' }]
+  });
+
+  assert.deepEqual(result, { kind: 'html', imageCount: 1 });
+  assert.equal(files[0][0], '带图_小说.html');
+  assert.equal(files[0][1].type, 'text/html;charset=utf-8');
+  assert.match(files[0][1].parts[0], /data:image\/jpeg;base64,SGk=/);
+  assert.doesNotMatch(files[0][1].parts[0], /src="images\/10-001\.jpg"/);
+});
+
+test('series HTML includes a linked table of contents', () => {
+  const html = core.formatNovelHtml({
+    title: '系列',
+    text: '不使用系列正文',
+    chapters: [
+      { title: '第一章', text: '甲' },
+      { title: '第二章', text: '乙' }
+    ]
+  });
+
+  assert.match(html, /<nav aria-label="目录">/);
+  assert.match(html, /href="#chapter-1">第 1 篇：第一章/);
+  assert.match(html, /id="chapter-2"><h2>第 2 篇：第二章/);
+  assert.doesNotMatch(html, /不使用系列正文/);
 });
 
 class FakeZip {
   constructor() {
     this.files = [];
-    this.generateCalls = [];
+    this.finished = false;
   }
 
   file(name, data) {
@@ -316,9 +434,8 @@ class FakeZip {
     return this;
   }
 
-  async generateAsync(options, onUpdate) {
-    this.generateCalls.push(options);
-    onUpdate({ percent: 50 });
+  finish() {
+    this.finished = true;
     return { zip: true };
   }
 }
@@ -377,9 +494,42 @@ test('exactly 20% failures creates a partial ZIP and failure list', async () => 
     '001.jpg', '002.jpg', '004.jpg', '005.jpg', '下载失败.txt'
   ]);
   assert.match(zip.files.at(-1)[1], /第 3 页.*forbidden/);
-  assert.deepEqual(zip.generateCalls, [{ type: 'blob', compression: 'STORE' }]);
+  assert.equal(zip.finished, true);
   assert.equal(downloads[0][0], '[pixiv_10] 漫画.zip');
   assert.deepEqual(result, { kind: 'zip', successCount: 4, failureCount: 1 });
+});
+
+test('multi-page artwork uses bounded concurrency and preserves ZIP order', async () => {
+  const zip = new FakeZip();
+  const percentages = [];
+  let active = 0;
+  let maxActive = 0;
+  const downloader = core.createArtworkDownloader({
+    concurrency: 2,
+    requestBinary: async (url) => {
+      const index = Number(url.match(/_p(\d+)\./)[1]);
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active -= 1;
+      return new Uint8Array([index]);
+    },
+    createZip: () => zip,
+    makeBlob: () => { throw new Error('multi-page path must not create a single Blob'); },
+    downloadFile: async () => {}
+  });
+
+  const result = await downloader.download({ id: '10', title: '漫画', pages: artworkPages(4) },
+    (progress) => {
+      if (progress.phase === 'zip') percentages.push(progress.percent);
+    });
+
+  assert.equal(maxActive, 2);
+  assert.deepEqual(percentages, [0, 25, 50, 75, 100]);
+  assert.deepEqual(zip.files.map(([name]) => name), [
+    '001.jpg', '002.jpg', '003.jpg', '004.jpg'
+  ]);
+  assert.deepEqual(result, { kind: 'zip', successCount: 4, failureCount: 0 });
 });
 
 test('exceeds 20% failures stops and creates no ZIP download', async () => {
@@ -390,14 +540,16 @@ test('exceeds 20% failures stops and creates no ZIP download', async () => {
     requestBinary: async () => { attempts += 1; throw new Error('blocked'); },
     createZip: () => zip,
     makeBlob: () => ({}),
-    downloadFile: async (...args) => downloads.push(args)
+    downloadFile: async (...args) => downloads.push(args),
+    concurrency: 1
   });
   await assert.rejects(
     downloader.download({ id: '10', title: '漫画', pages: artworkPages(5) }),
     /失败图片超过 20%/
   );
   assert.equal(attempts, 4);
-  assert.equal(zip.generateCalls.length, 0);
+  assert.equal(zip.finished, false);
+  assert.deepEqual(zip.files, []);
   assert.equal(downloads.length, 0);
 });
 
@@ -542,6 +694,36 @@ test('controller downloads a formatted series using its title', async () => {
 
   assert.equal(downloaded[0][0], '系列');
   assert.match(downloaded[0][1], /^系列\n\n===== 第 1 篇：第一章 =====/);
+});
+
+test('controller sends series chapters to the HTML downloader for a table of contents', async () => {
+  const documents = [];
+  const client = {
+    getNovel: async () => ({
+      id: '9', title: '标题', text: '正文', series: { id: '7', title: '系列' }
+    }),
+    getWholeSeries: async () => ({
+      title: '系列',
+      results: [
+        { ok: true, novel: { title: '第一章', text: '甲', images: [] } },
+        { ok: false, id: '2', error: '无权访问' }
+      ],
+      successCount: 1,
+      failureCount: 1
+    })
+  };
+  const controller = core.createController(makeControllerDependencies({
+    client,
+    downloadNovel: async (document) => documents.push(document)
+  }));
+
+  await controller.downloadSeries();
+
+  assert.equal(documents[0].forceHtml, true);
+  assert.deepEqual(documents[0].chapters, [
+    { title: '第一章', text: '甲' },
+    { title: '作品 2', text: '[提取失败：无权访问]' }
+  ]);
 });
 
 test('artwork controller reports download and ZIP progress', async () => {
@@ -776,6 +958,74 @@ test('userscript bootstrap tolerates unavailable preference globals', () => {
   assert.doesNotThrow(() => vm.runInNewContext(source, sandbox));
 });
 
+test('artwork can finish in a hidden tab without page timers or a save prompt', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'pixiv-novel-extractor.user.js'), 'utf8');
+  const doc = new FakeDocument();
+  doc.hidden = false;
+  doc.hasFocus = () => !doc.hidden;
+  let start;
+  let held = false;
+  let lockDone;
+  const requests = [];
+  const saves = [];
+  const entries = [];
+  const sandbox = {
+    document: doc, URL, Blob, MessageChannel, TextEncoder, Uint8Array,
+    location: { href: 'https://www.pixiv.net/artworks/10' },
+    setTimeout() { throw new Error('page timers suspended'); },
+    navigator: { locks: {
+      request(_name, options, run) {
+        assert.equal(options.mode, 'shared');
+        held = true;
+        lockDone = Promise.resolve(run({})).finally(() => { held = false; });
+        return lockDone;
+      }
+    } },
+    GM_setClipboard() {},
+    GM_registerMenuCommand(_name, run) { start = run; },
+    fetch: async (url) => ({
+      ok: true,
+      json: async () => ({ body: url.includes('/pages')
+        ? artworkPages(5).map(({ url }) => ({ urls: { original: url } }))
+        : { id: '10', title: '漫画', illustType: 0 } })
+    }),
+    GM_xmlhttpRequest(options) {
+      requests.push({ timeout: options.timeout, held });
+      if (options.url.includes('_p1.')) options.ontimeout();
+      else options.onload({ status: 200, response: new Uint8Array([requests.length]).buffer });
+    },
+    fflate: {
+      Zip: class {
+        constructor(write) { this.write = write; }
+        add(entry) { entries.push(entry); }
+        end() { this.write(null, new Uint8Array([1]), true); }
+      },
+      ZipPassThrough: class {
+        constructor(name) { this.name = name; }
+        push(bytes, final) { this.bytes = bytes; this.final = final; }
+      }
+    },
+    GM_download(options) {
+      saves.push({ name: options.name, saveAs: options.saveAs, held });
+      options.onload();
+    }
+  };
+  vm.runInNewContext(source, sandbox);
+  start();
+  doc.hidden = true;
+  assert.ok(lockDone);
+  await lockDone;
+  assert.equal(held, false);
+  assert.equal(requests.length, 6);
+  assert.ok(requests.every((request) => request.held && request.timeout > 0));
+  assert.deepEqual(entries.map((entry) => entry.name), [
+    '001.jpg', '003.jpg', '004.jpg', '005.jpg', '下载失败.txt'
+  ]);
+  assert.ok(entries.every((entry) => entry.bytes instanceof Uint8Array && entry.final));
+  assert.match(new TextDecoder().decode(entries.at(-1).bytes), /第 2 页.*超时/);
+  assert.deepEqual(saves, [{ name: '[pixiv_10] 漫画.zip', saveAs: false, held: true }]);
+});
+
 test('bootstrap registers the three menu commands on a valid novel URL', () => {
   const labels = [];
   const writes = [];
@@ -864,6 +1114,7 @@ test('artwork URL registers only artwork download UI', () => {
 
 test('artwork download follows live A to B SPA navigation', async () => {
   let href = 'https://www.pixiv.net/artworks/10';
+  let focused = true;
   const apiRequests = [];
   const imageRequests = [];
   const downloads = [];
@@ -875,7 +1126,7 @@ test('artwork download follows live A to B SPA navigation', async () => {
   };
   const controller = core.bootstrap({
     getHref: () => href,
-    document: {},
+    document: { hidden: false, hasFocus: () => focused },
     fetch: async (url) => {
       apiRequests.push(url);
       const id = url.match(/\/illust\/(\d+)/)[1];
@@ -888,7 +1139,7 @@ test('artwork download follows live A to B SPA navigation', async () => {
     },
     clipboard: () => {},
     download: (options) => {
-      downloads.push(options.name);
+      downloads.push([options.name, options.saveAs]);
       options.onload();
     },
     gmRequest: (options) => {
@@ -908,6 +1159,7 @@ test('artwork download follows live A to B SPA navigation', async () => {
 
   await controller.downloadArtwork();
   href = 'https://www.pixiv.net/artworks/20';
+  focused = false;
   await controller.downloadArtwork();
 
   assert.deepEqual(apiRequests, [
@@ -921,7 +1173,7 @@ test('artwork download follows live A to B SPA navigation', async () => {
     'https://i.pximg.net/20_p0.jpg'
   ]);
   assert.deepEqual(downloads, [
-    '[pixiv_10] 作品 10.jpg',
-    '[pixiv_20] 作品 20.jpg'
+    ['[pixiv_10] 作品 10.jpg', true],
+    ['[pixiv_20] 作品 20.jpg', false]
   ]);
 });
